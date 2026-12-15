@@ -1033,7 +1033,7 @@ test('宿主设置存储：规范化、原子落盘并可跨重建读取', () =>
 })
 
 /** apply 宿主半，返回它注册的路由与首帧注入行。 */
-function applyHost({ expectedOrigin, connection } = {}) {
+function applyHost({ expectedOrigin, connection, authConnection } = {}) {
   const routes = []
   const handlers = []
   const defaultConnection = {
@@ -1046,6 +1046,13 @@ function applyHost({ expectedOrigin, connection } = {}) {
   const activeConnection = connection === undefined ? defaultConnection : connection
   host.apply({
     connection: activeConnection,
+    inject: authConnection !== undefined
+      ? (deps, cb) => {
+          if (Array.isArray(deps) && deps.includes('connection.authentication')) {
+            cb({ connection: authConnection })
+          }
+        }
+      : undefined,
     get: (name) => (name === 'connection' ? activeConnection : undefined),
     reflect: {
       get: (name) => {
@@ -1131,6 +1138,26 @@ test('宿主半：导出 inject 含 connection，且全部 6 条路由均强制�
     { setHeader() {}, end: (text) => { pingBody = JSON.parse(text) } },
   )
   assert.equal(pingBody?.ok, true)
+
+  // 7. 0.3.0-rc.2 Cordis 子 fiber 注入：顶层 ctx.connection.admit 缺 connection.authentication 抛错时改走子 fiber
+  const { routes: fiberRoutes } = applyHost({
+    connection: {
+      admit() { throw new Error('cannot get property "connection.authentication" without inject') },
+    },
+    authConnection: {
+      trusted: true,
+      admit() {
+        if (this.trusted !== true) throw new Error('lost this binding')
+        return { peer: { id: 'p-auth', signal: { aborted: false } } }
+      },
+    },
+  })
+  let fiberPing = null
+  await fiberRoutes.find((r) => r.path === '/enh/ping').handler(
+    { url: '/enh/ping' },
+    { setHeader() {}, end: (text) => { fiberPing = JSON.parse(text) } },
+  )
+  assert.equal(fiberPing?.ok, true, '注入 connection.authentication 子 fiber 后 /enh/ping 应返回 200')
 })
 
 test('0.3.0-rc.1 适配：peerDependencies 覆盖 0.3.0-rc.1，且新版卡片/浮层/侧栏玻璃 token 全量接管', () => {
