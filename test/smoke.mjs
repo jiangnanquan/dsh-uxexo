@@ -1107,6 +1107,68 @@ test('宿主半：导出 inject 含 connection，且全部 6 条路由均强制�
 
   // 4. requestRejection 抛错 → fail-closed 返回 403
   await runAll({ requestRejection() { throw new Error('boom') } }, 403)
+
+  // 5. 0.3.0-rc.1 connection.admit()：{ rejection } 返回对应状态码，{ peer } 放行，缺 peer/抛错 fail-closed 403
+  await runAll({ trusted: true, admit() { if (!this.trusted) throw new Error('this'); return { rejection: 401 } } }, 401)
+  await runAll({ admit() { return { rejection: 403 } } }, 403)
+  await runAll({ admit() { return { rejection: 503 } } }, 503)
+  await runAll({ admit() { return {} } }, 403)
+  await runAll({ admit() { throw new Error('admit boom') } }, 403)
+
+  // 6. 0.3.0-rc.1 connection.admit() 返回 { peer } → /enh/ping 正常返回 200
+  const { routes: admitRoutes } = applyHost({
+    connection: {
+      trusted: true,
+      admit() {
+        if (this.trusted !== true) throw new Error('lost this binding')
+        return { peer: { id: 'p1', signal: { aborted: false } } }
+      },
+    },
+  })
+  let pingBody = null
+  await admitRoutes.find((r) => r.path === '/enh/ping').handler(
+    { url: '/enh/ping' },
+    { setHeader() {}, end: (text) => { pingBody = JSON.parse(text) } },
+  )
+  assert.equal(pingBody?.ok, true)
+})
+
+test('0.3.0-rc.1 适配：peerDependencies 覆盖 0.3.0-rc.1，且新版卡片/浮层/侧栏玻璃 token 全量接管', () => {
+  const pkg = JSON.parse(read('package.json'))
+  const themeRange = pkg.peerDependencies?.['@deepseek-ai/dsh-client-ui-theme'] || ''
+  assert.ok(themeRange.includes('0.3.0-rc.1'), 'peerDependencies 必须放行 @deepseek-ai/dsh-client-ui-theme 0.3.0-rc.1')
+
+  const RC30_TOKENS = [
+    '--dsw-alias-card-fill',
+    '--dsw-alias-card-fill-hover',
+    '--dsw-alias-card-tile-fill',
+    '--dsw-alias-hovercard-bg',
+    '--dsw-alias-hovercard-label-primary',
+    '--dsw-alias-appearance-selected-fill',
+    '--dsw-alias-appearance-selected-border',
+    '--dsw-alias-border-selected',
+    '--dsw-alias-label-on-color',
+    '--dsw-alias-state-done-primary',
+    '--dsw-alias-toast-action',
+    '--dsw-alias-tooltip-label',
+    '--dsw-alias-trajectory-accent',
+    '--dsw-specific-sidebar-tint',
+    '--dsw-specific-sidebar-glass-fill',
+    '--dsw-specific-sidebar-glass-hover',
+  ]
+  const styles = collectStyleText()
+  for (const theme of internals.THEMES) {
+    if (theme.key === 'off' || theme.key === 'solarized-light') continue
+    const t = internals.themeTokens(theme)
+    for (const token of RC30_TOKENS) {
+      assert.ok(token in t, `${theme.key} 缺少 0.3.0-rc.1 token: ${token}`)
+    }
+    const start = styles.indexOf('html[data-dsh-ux="on"][data-dsh-ux-theme="' + theme.key + '"] body {')
+    const block = styles.slice(start, styles.indexOf('}', start))
+    for (const token of RC30_TOKENS) {
+      assert.ok(block.includes(token + ':'), `${theme.key} CSS 块缺少 0.3.0-rc.1 token: ${token}`)
+    }
+  }
 })
 
 test('宿主半：注册 6 条路由，含 /enh/config、/enh/ping 与 /enh/calendar，且构建号取自 package.json', () => {
@@ -1624,6 +1686,135 @@ test('宿主半：session-usage 带出最近一次请求的 provider / model', (
 test('宿主半不再引用已被删掉的 themeMarkInjection', () => {
   assert.ok(!hostSource.includes('themeMarkInjection'))
   assert.ok(hostSource.includes('configMarkInjection'))
+})
+
+test('0.3.0-rc.2 适配：Session v4 路由提取（config.model + request/context）与互斥 TokenUsage 精准计费（防缓存高于输入时误归零）', () => {
+  const peakTime = Date.UTC(2026, 11, 15, 2, 0) // 2026-12-15 10:00 北京时间（周二工作日高峰）
+  // 1) Session v4: model 在 header.config.model，且 TokenUsage 为互斥桶（surfaceOp='append'，cacheReadTokens > inputTokens）
+  const v4Fold = host.__test.foldEvents([
+    {
+      type: 'request/header',
+      time: peakTime - 1000,
+      data: { header: { config: { provider: 'deepseek-official', model: 'deepseek-v4-pro', maxTokens: 128000 } } },
+    },
+    {
+      type: 'assistant/message',
+      time: peakTime,
+      surfaceOp: 'append',
+      data: {
+        usage: { inputTokens: 1000, cacheReadTokens: 20000, cacheWriteTokens: 500, outputTokens: 200, totalTokens: 21700 },
+      },
+    },
+  ])
+  assert.equal(v4Fold.provider, 'deepseek-official')
+  assert.equal(v4Fold.model, 'deepseek-v4-pro', '0.3 Session v4 必须从 header.config.model 读出 Pro 模型')
+  assert.equal(v4Fold.input, 1500, 'Session v4 互斥口径下未缓存输入应为 inputTokens + cacheWriteTokens = 1500，绝不能减 cacheRead 归零')
+  assert.equal(v4Fold.cacheRead, 20000)
+  assert.equal(v4Fold.output, 200)
+  // Pro 高峰价：hit=0.3, miss=9.0, out=27.0（元 / 百万 tok）=> (1500*9 + 20000*0.3 + 200*27)/1e6 = (13500 + 6000 + 5400)/1e6 = 0.0249
+  assert.ok(Math.abs(v4Fold.cost - 0.0249) < 1e-9, 'Pro 高峰成本应精确为 0.0249 元，实际: ' + v4Fold.cost)
+
+  // 2) request/context 路由变更事件同样可更新 provider / model
+  const ctxFold = host.__test.foldEvents([
+    { type: 'request/context', time: peakTime - 500, data: { provider: 'deepseek-account', model: 'deepseek-flash' } },
+    { type: 'assistant/message', time: peakTime, surfaceOp: 'append', data: { usage: { inputTokens: 2000, cacheReadTokens: 5000, outputTokens: 100 } } },
+  ])
+  assert.equal(ctxFold.provider, 'deepseek-account')
+  assert.equal(ctxFold.model, 'deepseek-flash')
+  assert.equal(ctxFold.input, 2000)
+
+  // 3) 0.1/0.2 旧会话格式向后兼容（无 surfaceOp、无 cacheWriteTokens、无互斥 totalTokens => inputTokens 含缓存，仍走减法）
+  const legacyFold = host.__test.foldEvents([
+    { type: 'request/header', time: peakTime - 1000, data: { header: { model: 'deepseek-v4-pro', config: { provider: 'deepseek-official' } } } },
+    { type: 'assistant/message', time: peakTime, data: { usage: { inputTokens: 21000, cacheReadTokens: 20000, outputTokens: 200 } } },
+  ])
+  assert.equal(legacyFold.model, 'deepseek-v4-pro')
+  assert.equal(legacyFold.input, 1000, '旧格式无 surfaceOp 时应维持 inputTokens - cacheReadTokens = 1000')
+})
+
+test('0.3.0-rc.2 适配：/enh/config 放行 Electron 桌面端 dsh-app://app 同源写入并拒绝外部跨域', async () => {
+  const home = mkdtempSync(join(tmpdir(), 'uxexo-dshapp-'))
+  const previous = process.env.DSH_HOME
+  process.env.DSH_HOME = home
+  try {
+    const { routes } = applyHost({ expectedOrigin: 'http://127.0.0.1:3081' })
+    const route = routes.find((entry) => entry.path === '/enh/config')
+
+    // dsh-app://app 允许写入
+    const reqOk = new EventEmitter()
+    reqOk.method = 'POST'
+    reqOk.headers = { 'x-dsh-plugin': 'dsh-uxexo', origin: 'dsh-app://app' }
+    let statusOk = 0
+    let bodyOk = null
+    const pOk = route.handler(reqOk, { writeHead: (c) => { statusOk = c }, end: (t) => { bodyOk = JSON.parse(t) } })
+    reqOk.emit('data', JSON.stringify({ settings: { theme: 'tokyo-night' } }))
+    reqOk.emit('end')
+    await pOk
+    assert.equal(statusOk, 200)
+    assert.deepEqual(bodyOk, { ok: true })
+    assert.equal(readSettings({ home }).theme, 'tokyo-night')
+
+    // 恶意外部 origin 仍被 403 拦截
+    const reqBad = new EventEmitter()
+    reqBad.method = 'POST'
+    reqBad.headers = { 'x-dsh-plugin': 'dsh-uxexo', origin: 'https://evil.example.com' }
+    let statusBad = 0
+    await route.handler(reqBad, { writeHead: (c) => { statusBad = c }, end() {} })
+    assert.equal(statusBad, 403)
+  } finally {
+    if (previous === undefined) delete process.env.DSH_HOME
+    else process.env.DSH_HOME = previous
+    rmSync(home, { recursive: true, force: true })
+  }
+})
+
+test('0.3.0-rc.2 适配：Shiki 语法高亮、JSON 树、插画、思考遮罩、原生宽度轴、动态字号增量与顶层浮层总线完备', () => {
+  const styles = collectStyleText()
+  const RC2_TOKENS = [
+    '--dsw-alias-settings-card-fill',
+    '--dsw-alias-settings-card-stroke',
+    '--dsw-alias-illustration-background',
+    '--dsw-alias-illustration-surface',
+    '--dsw-alias-json-tree-keyword',
+    '--dsw-alias-json-tree-string',
+    '--dsw-linear-gradient-think',
+    '--dsw-linear-think-select',
+    '--shiki-foreground',
+    '--shiki-background',
+    '--shiki-token-keyword',
+    '--shiki-token-string',
+    '--shiki-token-function',
+    '--shiki-token-comment',
+  ]
+  for (const theme of internals.THEMES) {
+    if (theme.key === 'off' || theme.key === 'solarized-light') continue
+    const t = internals.themeTokens(theme)
+    for (const token of RC2_TOKENS) {
+      assert.ok(token in t, `${theme.key} 缺少 0.3.0-rc.2 token: ${token}`)
+    }
+  }
+  // Solarized 在官方深色底（body[data-ds-dark-theme]）下的防漏黑保护块存在
+  assert.ok(styles.includes('html[data-dsh-ux="on"][data-dsh-ux-theme="solarized-light"] body[data-ds-dark-theme]'))
+  // 0.3 原生对话宽度轴（尊重 --dsh-chat-user-width 拖拽偏好）与 0.3 动态字号增量 / 终端字体族
+  assert.ok(styles.includes('--dsh-chat-content-width-resolved: var('))
+  assert.ok(styles.includes('--dsh-chat-user-width'))
+  assert.ok(styles.includes('--dsh-font-family-terminal: var(--dshx-font-family) !important;'))
+  assert.ok(styles.includes('var(--dsh-content-font-delta, 0px)'))
+  assert.ok(styles.includes('var(--dsh-code-font-delta, 0px)'))
+
+  // 顶层用量浮层控制器开关往返
+  assert.equal(internals.usageOverlayBus.get().open, false)
+  internals.usageOverlayBus.open()
+  assert.equal(internals.usageOverlayBus.get().open, true)
+  internals.usageOverlayBus.close()
+  assert.equal(internals.usageOverlayBus.get().open, false)
+
+  const sampleFold = { input: 120, cacheRead: 800, output: 50, cost: 0.0012, requests: 2, steps: [] }
+  internals.sessionOverlayBus.open(sampleFold)
+  assert.equal(internals.sessionOverlayBus.get().open, true)
+  assert.equal(internals.sessionOverlayBus.get().payload.requests, 2)
+  internals.sessionOverlayBus.close()
+  assert.equal(internals.sessionOverlayBus.get().open, false)
 })
 
 await Promise.all(pending)
