@@ -1876,5 +1876,51 @@ test('0.3.0-rc.2 适配：Shiki 语法高亮、JSON 树、插画、思考遮罩�
   assert.equal(internals.sessionOverlayBus.get().open, false)
 })
 
+test('0.3.0-rc.4 适配：宿主半热重载时注销全部 6 条 webServer 路由（防 duplicate exact route）且 Solarized 深色底保护 Switch 滑块色', () => {
+  const exactTable = new Map()
+  const webServer = {
+    register(route) {
+      if (exactTable.has(route.path)) {
+        throw new Error(`webserver: duplicate ${route.kind} route "${route.path}"`)
+      }
+      exactTable.set(route.path, route)
+      return () => { exactTable.delete(route.path) }
+    },
+    getOrigin: () => 'http://127.0.0.1:3081',
+  }
+  const effects = []
+  const makeCtx = () => ({
+    connection: { admit: () => ({ peer: { id: 'p1' } }) },
+    get: () => undefined,
+    reflect: { get: (k) => (k === 'webServer' ? webServer : undefined) },
+    on: () => {},
+    effect: (factory) => { effects.push(factory()) },
+  })
+
+  host.apply(makeCtx())
+  assert.equal(exactTable.size, 6, '首次 apply 应注册全部 6 条路由')
+
+  // 模拟 DSH 0.3.0-rc.4 热卸载/重载：先执行 effect 清理，再重新 apply 不得抛出 duplicate exact route
+  while (effects.length > 0) effects.pop()()
+  assert.equal(exactTable.size, 0, 'dispose 后必须清空全部 6 条路由，避免热重载冲突')
+  host.apply(makeCtx())
+  assert.equal(exactTable.size, 6, '热重载二次 apply 应无冲突重新注册 6 条路由')
+
+  // Solarized 交叉深色底（官方深色偏好 + UXEXO Solarized 浅色）保护 0.3.0-rc.4 Switch 圆点与遮罩/闪光 token
+  const styles = collectStyleText()
+  const darkGuardStart = styles.indexOf('html[data-dsh-ux="on"][data-dsh-ux-theme="solarized-light"] body[data-ds-dark-theme]')
+  assert.ok(darkGuardStart !== -1)
+  const darkGuardBlock = styles.slice(darkGuardStart, styles.indexOf('}', darkGuardStart) + 1)
+  for (const token of [
+    '--dsw-alias-label-primary-foreground',
+    '--dsw-alias-bg-mask-drop',
+    '--dsw-alias-label-shimmer',
+    '--dsw-alias-state-idle-primary',
+    '--dsw-specific-sidebar-right-flash',
+  ]) {
+    assert.ok(darkGuardBlock.includes(token), `Solarized 深色底保护块缺少 0.3.0-rc.4 交叉 token: ${token}`)
+  }
+})
+
 await Promise.all(pending)
 console.log('\n' + passed + ' 项通过' + (process.exitCode ? '（有失败）' : ''))
