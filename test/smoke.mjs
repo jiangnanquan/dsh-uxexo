@@ -384,6 +384,38 @@ test('静默迁移：磁盘尚未落盘但存在旧 cookie 时，启动自动回
   assert.equal(freshCalled, 0)
 })
 
+test('热重载：dispose 保留磁盘配置标记，旧 cookie 不会覆盖磁盘设置', () => {
+  const diskState = internals.normalizeState({
+    master: true, theme: 'claude-light', font: 'auto', fontweight: 'semibold', ink: 'deep',
+    layout: false, fold: true, usage: false, quietnew: false,
+  })
+  const staleCookie = internals.normalizeState({
+    master: true, theme: 'solarized-light', font: 'sans-term', fontweight: 'regular', ink: 'theme',
+    layout: true, fold: false, usage: true, quietnew: false,
+  })
+  const dom = createDom({ 'data-dsh-ux-config-source': 'disk' })
+  dom.document.cookie = 'dsh-uxexo-config=' + internals.serializeState(staleCookie)
+  withDom(client, dom, {}, () => internals.applyStateToDom(diskState))
+
+  // 模拟插件更新/回滚触发客户端热重载：先 dispose 旧实例，再 apply 新实例。
+  withDom(client, dom, {}, () => internals.clearStateFromDom())
+  assert.equal(dom.attributes.get('data-dsh-ux-config-source'), 'disk', '热重载后必须保留磁盘配置来源标记')
+  assert.deepEqual(
+    JSON.parse(dom.attributes.get('data-dsh-ux-config-state')),
+    JSON.parse(JSON.stringify(diskState)),
+    '热重载后必须保留宿主注入的磁盘设置',
+  )
+  assert.equal(dom.attributes.get('data-dsh-ux'), undefined, '界面属性仍应被清理，避免卸载后残留')
+
+  const restored = withDom(client, dom, {}, () => internals.initialState())
+  assert.deepEqual(restored, diskState, '新实例应从磁盘设置恢复，而不是回退到旧 cookie')
+
+  let migrated = 0
+  const skipped = withDom(client, dom, {}, () => internals.migrateCookieToHostIfNeeded(() => { migrated += 1 }))
+  assert.equal(skipped, null, '磁盘标记仍在时不应触发 cookie 回填')
+  assert.equal(migrated, 0, '旧 cookie 不得覆盖宿主设置文件')
+})
+
 test('store.set 同时改写 html 属性和 cookie（即时开关的两条腿）', () => {
   const dom = createDom()
   withDom(client, dom, {}, () => {
