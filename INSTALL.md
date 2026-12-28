@@ -207,13 +207,14 @@ ELECTRON_RUN_AS_NODE=1 "$APP/Contents/MacOS/DeepSeek Harness" \
   加入西文 0.6 的字族(如 Maple Mono)会把汉字撑到 1.2,页面上的对齐自检块立刻能看出方框歪斜 ——
   这属于**预期内的现象**,不是渲染 bug。
 - **插件本体更新需要重启**:客户端半(`lib/client.js`)随页面刷新/客户端热重载换新,宿主半
-  (`lib/index.js`:5 条 `/enh/*` 路由 + 首帧注入脚本)由 dsh 进程启动时加载、无法热更新。两半构建号
+  (`lib/index.js`:6 条 `/enh/*` 路由 + 首帧注入脚本)由 dsh 进程启动时加载、无法热更新。两半构建号
   不一致时设置页会提示重启 —— 这是设计内的行为,不是缺陷。校验方式:`/enh/ping` 的 `build` 字段 vs
   `lib/client.js` 里的 `CLIENT_BUILD` vs `package.json.version`,三者必须相同(升版时一起改)。
 - **计价表硬编码**:`lib/index.js` 的 `pricingFor` / `PRICE_TABLES` 按官方峰谷价写死——高峰仅工作日(周一至周五,不含法定节假日)北京时间 9:00–12:00、14:00–18:00,周末与法定节假日全天空闲价(高峰价一半);历史成本按 2026-08-17、2026-08-23、2026-09-10 12:00 三个调价节点分段。官方调价时必须人工更新——AI 不可自行假设当前价格仍准确。
 - **节假日日历自动获取**:`lib/calendar.js` 每年自动从 [holiday-cn](https://github.com/NateScarlet/holiday-cn)(按国办通知维护的机读 JSON)拉取当年与次年放假安排,解析 `isOffDay` 日期并缓存到 `~/.dsh/dsh-uxexo/calendar-<年份>.json`;往年不可变,当年/次年 7 天刷新,客户端每 6 小时同步。次年安排未发布时返回空数据不会误判为「无节假日」;断网用内置 2026 表兜底。客户端半与宿主半的内置兜底表由冒烟测试核对一致——正常年份不需要人工补表,只有兜底表需要时可手工更新。
-- **DOM 依赖**:折叠胶囊 0.1.x 依赖 `data-chat-flow`、`data-tool`、`data-variant="think"` 等属性名；0.2.0 依赖官方过程分组契约 `data-step-process-content` / `data-chat-group-key` / `data-chat-turn` / `data-chat-flow-kind="turn-process"`（挂载点只认 `data-*`，不绑 CSS Module 哈希类名）。DSH 升级若改这些属性，折叠功能会自禁用并回落到不影响其余功能的空转状态。
+- **DOM 依赖**:折叠胶囊 0.1.x 依赖 `data-chat-flow`、`data-tool`、`data-variant="think"` 等属性名；0.2.0+ 依赖官方过程分组契约 `data-step-process-content` / `data-chat-group-key` / `data-chat-turn` / `data-chat-flow-kind="turn-process"`（挂载点只认 `data-*`，不绑 CSS Module 哈希类名）。DSH 升级若改这些属性，折叠功能会自禁用并回落到不影响其余功能的空转状态。
+- **0.4 会话面板让位**:官方 `ui-session-panel` 停靠时会在 `[data-conversation-content]` 上落 `data-session-panel-reserve`，并要求正文末端留出 348px。紧凑布局在该标记存在时额外用 `--dsh-conversation-viewport-width - 380px` 给正文宽封顶，既保持加宽观感，又不会把会话面板（含 dsh-context 的上下文卡片）挤成自动隐藏。
 - **凭据**:API key 通过 `credentials.resolve("DEEPSEEK_API_KEY")` 运行时解析,本插件从不读取/存储 key 文件。
 - **余额接口的根**:`resolveBaseURL` 读 `llm-deepseek` 当前生效的 `baseURL`,再剥掉 `/anthropic`、`/anthropic/v1`、`/v1` 等接口后缀得到接口根(余额在 OpenAI 兼容根的 `/user/balance` 上)。两代 settings 服务形状不同——0.1.x 走 `settings.get(section)`,0.2.0 走 `settings.describe()` 的 volatile 表单投影(该字段恰好声明为 volatile);两条路都取不到时回落 `https://api.deepseek.com`。若用户把对话端点指向不带这些后缀的自建路径,余额接口会被拼到错误的根上。
-- **peer 版本闸门**:dsh 在加载 bundle 前校验 `@deepseek-ai/dsh-*` 的 `peerDependencies`(含 prerelease),不满足的 bundle 会被**跳过并记入 `skippedBundles`**——装上了也不加载。当前范围是 `^0.1.0-rc.6 || ^0.2.0-rc.2`,dsh 0.3 起需要重新适配。
+- **peer 版本闸门**:dsh 在加载 bundle 前校验 `engines.dsh`(若存在,优先于 `peerDependencies`)或 `@deepseek-ai/dsh-*` 的 `peerDependencies`(含 prerelease),不满足的 bundle 会被**跳过并记入 `skippedBundles`**——装上了也不加载。当前 `engines.dsh` 覆盖 `^0.1.0-rc.6 || ^0.2.0-rc.2 || ^0.3.0-rc.1 || ^0.4.0-rc.1`；0.4.0-rc.1 已适配 Cordis 关联键 `connection:authentication`、onboarding 主题 token 与会话日志契约。
 - **平台**:插件本体与平台无关。仓库内 `desktop/` 那套 Electron 轻量封装**已废弃**(官方桌面版自带壳,不再需要安装),仅作历史参考。

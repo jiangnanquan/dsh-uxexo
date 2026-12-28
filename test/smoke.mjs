@@ -1068,6 +1068,7 @@ test('宿主设置存储：规范化、原子落盘并可跨重建读取', () =>
 function applyHost({ expectedOrigin, connection, authConnection } = {}) {
   const routes = []
   const handlers = []
+  const injections = []
   const defaultConnection = {
     trusted: true,
     requestRejection() {
@@ -1080,7 +1081,9 @@ function applyHost({ expectedOrigin, connection, authConnection } = {}) {
     connection: activeConnection,
     inject: authConnection !== undefined
       ? (deps, cb) => {
-          if (Array.isArray(deps) && deps.includes('connection.authentication')) {
+          injections.push(deps)
+          if (Array.isArray(deps)
+            && (deps.includes('connection:authentication') || deps.includes('connection.authentication'))) {
             cb({ connection: authConnection })
           }
         }
@@ -1097,7 +1100,7 @@ function applyHost({ expectedOrigin, connection, authConnection } = {}) {
   })
   const table = []
   for (const handler of handlers) handler(table)
-  return { routes, table }
+  return { routes, table, injections }
 }
 
 test('宿主半：导出 inject 含 connection，且全部 6 条路由均强制执行 requestRejection 鉴权（含 fail-closed）', async () => {
@@ -1920,6 +1923,80 @@ test('0.3.0-rc.4 适配：宿主半热重载时注销全部 6 条 webServer 路�
   ]) {
     assert.ok(darkGuardBlock.includes(token), `Solarized 深色底保护块缺少 0.3.0-rc.4 交叉 token: ${token}`)
   }
+})
+
+test('0.4.0-rc.1 适配：engines.dsh 覆盖 0.4.0-rc.1，Cordis 关联键迁移 connection:authentication 并保留旧键回退，onboarding token 全量接管', async () => {
+  const pkg = JSON.parse(read('package.json'))
+  const engineRange = pkg.engines?.dsh || ''
+  assert.ok(engineRange.includes('0.4.0-rc.1'), 'engines.dsh 必须覆盖 DSH 0.4.0-rc.1')
+  assert.ok((pkg.peerDependencies?.['@deepseek-ai/dsh-client-ui-theme'] || '').includes('0.4.0-rc.1'),
+    'peerDependencies 的主题范围也必须覆盖 0.4.0-rc.1')
+  assert.equal(pkg.engines?.dsh, pkg.peerDependencies?.['@deepseek-ai/dsh-client-ui-theme'],
+    'engines.dsh 与主题 peer 范围保持一致，避免两处漂移')
+
+  // 0.4 Cordis 关联服务键名迁到冒号：顶层 ctx.connection.admit() 失效时，冒号子 fiber 必须可用
+  const { routes, injections, table } = applyHost({
+    connection: {
+      admit() { throw new Error('cannot get property "connection:authentication" without inject') },
+    },
+    authConnection: {
+      trusted: true,
+      admit() {
+        if (this.trusted !== true) throw new Error('lost this binding')
+        return { peer: { id: 'p4', signal: { aborted: false } } }
+      },
+    },
+  })
+  assert.ok(injections.some((deps) => Array.isArray(deps) && deps.includes('connection:authentication')),
+    '宿主半必须注入新的 connection:authentication 关联服务键')
+  assert.ok(injections.some((deps) => Array.isArray(deps) && deps.includes('connection.authentication')),
+    '宿主半必须保留旧 connection.authentication 注入以兼容 DSH 0.3')
+  let ping = null
+  await routes.find((r) => r.path === '/enh/ping').handler(
+    { url: '/enh/ping' },
+    { setHeader() {}, end: (text) => { ping = JSON.parse(text) } },
+  )
+  assert.equal(ping?.ok, true, '通过 connection:authentication 子 fiber 注入后 /enh/ping 应返回 200')
+  assert.equal(table.length, 1)
+
+  // 0.4 新增 4 个 onboarding 语义 token：生成主题与 Solarized 手写块都必须接管
+  const ONBOARDING_TOKENS = [
+    '--dsw-alias-onboarding-accent',
+    '--dsw-alias-onboarding-card-fill',
+    '--dsw-alias-onboarding-secondary-fill',
+    '--dsw-alias-onboarding-checkbox-border',
+  ]
+  const styles = collectStyleText()
+  for (const theme of internals.THEMES) {
+    if (theme.key === 'off' || theme.key === 'solarized-light') continue
+    const t = internals.themeTokens(theme)
+    for (const token of ONBOARDING_TOKENS) {
+      assert.ok(token in t, `${theme.key} 缺少 0.4 onboarding token: ${token}`)
+    }
+    const start = styles.indexOf('html[data-dsh-ux="on"][data-dsh-ux-theme="' + theme.key + '"] body {')
+    const block = styles.slice(start, styles.indexOf('}', start))
+    for (const token of ONBOARDING_TOKENS) {
+      assert.ok(block.includes(token + ':'), `${theme.key} CSS 块缺少 0.4 onboarding token: ${token}`)
+    }
+  }
+  const solarizedStart = styles.indexOf('html[data-dsh-ux="on"][data-dsh-ux-theme="solarized-light"] body {')
+  const solarizedBlock = styles.slice(solarizedStart, styles.indexOf('}', solarizedStart))
+  for (const token of ONBOARDING_TOKENS) {
+    assert.ok(solarizedBlock.includes(token + ':'), `Solarized 手写块缺少 0.4 onboarding token: ${token}`)
+  }
+})
+
+test('0.4.0 会话面板兼容：紧凑布局在 data-session-panel-reserve 下按 viewportWidth - 380px 封顶，给官方停靠面板留足 348px', () => {
+  const styles = collectStyleText()
+  assert.ok(styles.includes('[data-conversation-content][data-session-panel-reserve]'),
+    '紧凑布局必须识别官方会话面板的 data-session-panel-reserve 标记')
+  const ruleStart = styles.indexOf('[data-conversation-content][data-session-panel-reserve]')
+  assert.notEqual(ruleStart, -1)
+  const rule = styles.slice(ruleStart, styles.indexOf('}', ruleStart))
+  assert.ok(rule.includes('--dsh-conversation-viewport-width'), '正文宽封顶必须使用官方发布的视口宽度变量')
+  assert.ok(rule.includes('- 380px'), '正文宽封顶必须为会话面板停靠预留 380px（348px 停靠空间 + 两侧 clearance）')
+  assert.ok(rule.includes('--dsh-chat-user-width'), '用户手动拖拽的宽度偏好仍然优先')
+  assert.ok(rule.includes('--dsh-chat-content-width-resolved'), '必须覆盖官方决议后的内容宽度变量')
 })
 
 await Promise.all(pending)
